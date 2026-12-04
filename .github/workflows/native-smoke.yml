@@ -2,13 +2,18 @@ name: Native smoke
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [native, full]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,5 +32,16 @@ jobs:
           fi
           awk '/^SwapTotal:/ {exit ($2 != 0)}' /proc/meminfo
           echo HOSTED_PREPARATION=PASS
+      - name: Install CPU-only test dependencies (hosted runner preparation)
+        if: matrix.mode == 'full'
+        run: |
+          set -eu
+          python3 -m venv "$RUNNER_TEMP/hexaflake-venv"
+          "$RUNNER_TEMP/hexaflake-venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.0'
+          echo "$RUNNER_TEMP/hexaflake-venv/bin" >> "$GITHUB_PATH"
       - name: Native fail-closed smoke
+        if: matrix.mode == 'native'
         run: python3 -B smoke.py
+      - name: Full fail-closed smoke (including coupling)
+        if: matrix.mode == 'full'
+        run: python3 -B smoke.py --full

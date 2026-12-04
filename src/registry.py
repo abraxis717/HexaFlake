@@ -9,7 +9,8 @@ subtree selection. Sorted flat ranges provide a strong nonhierarchical baseline.
 from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import Sequence
+from itertools import islice
+from typing import Iterable, Sequence
 from Hexaflag import DIGITS, HexaflagLattice
 
 DEPTH = 4
@@ -33,16 +34,21 @@ def code_to_address(code: int, depth: int = DEPTH) -> tuple:
 
 
 def address_to_code(addr: tuple, depth: int | None = None) -> int:
-    if not isinstance(addr, tuple) or not addr or type(addr[0]) is not int:
+    if type(addr) is not tuple or not addr or type(addr[0]) is not int:
         raise ValueError('ADDRESS_INVALID')
     n = addr[0]
     if type(n) is not int or not 0 <= n <= DEPTH or len(addr) != n + 1:
         raise ValueError('ADDRESS_INVALID')
-    if depth is not None and n != depth:
-        raise ValueError('ADDRESS_DEPTH_MISMATCH')
+    if depth is not None:
+        if type(depth) is not int or not 0 <= depth <= DEPTH:
+            raise ValueError('DEPTH_INVALID')
+        if n != depth:
+            raise ValueError('ADDRESS_DEPTH_MISMATCH')
     result = 0
     for d in addr[1:]:
-        if not isinstance(d, tuple) or d not in _DIGIT_TO_ID:
+        if (type(d) is not tuple or len(d) != 2
+                or any(type(v) is not int for v in d)
+                or d not in _DIGIT_TO_ID):
             raise ValueError('ADDRESS_DIGIT_INVALID')
         result = result * 7 + _DIGIT_TO_ID[d]
     return result
@@ -76,29 +82,55 @@ def fixture(count: int) -> tuple[Relation, ...]:
     return tuple(result)
 
 
-def _validate_relations(relations: Sequence[Relation]) -> tuple[Relation, ...]:
-    r = tuple(relations)
+def _validate_key(key: tuple) -> tuple:
+    if type(key) is not tuple or len(key) != 3:
+        raise ValueError('INVALID_RELATION_KEY')
+    source, target, channel = key
+    address_to_code(source, DEPTH)
+    address_to_code(target, DEPTH)
+    if type(channel) is not int or channel < 0:
+        raise ValueError('INVALID_CHANNEL')
+    return key
+
+
+def _validate_relations(relations: Iterable[Relation]) -> tuple[Relation, ...]:
+    # Read at most one element beyond the declared capacity, even for generators.
+    try:
+        r = tuple(islice(iter(relations), MAX_EDGES + 1))
+    except TypeError as exc:
+        raise ValueError('BAD_REGISTRY_SIZE_OR_TYPE') from exc
     if not 1 <= len(r) <= MAX_EDGES or any(type(x) is not Relation for x in r):
         raise ValueError('BAD_REGISTRY_SIZE_OR_TYPE')
-    if any(x.relation_id != j for j, x in enumerate(r)):
+    if any(type(x.relation_id) is not int or x.relation_id != j
+           for j, x in enumerate(r)):
         raise ValueError('RELATION_IDS_REQUIRE_CONTIGUOUS_ORDER')
+    for x in r:
+        _validate_key(x.key)
     if len({x.key for x in r}) != len(r):
         raise ValueError('DUPLICATE_RELATION_KEY')
-    for x in r:
-        address_to_code(x.source, DEPTH)
-        address_to_code(x.target, DEPTH)
-        if type(x.channel) is not int or x.channel < 0:
-            raise ValueError('INVALID_CHANNEL')
     return r
 
 
+def _resolve_keys(identity: dict, keys: Sequence[tuple]) -> list[int]:
+    # Retain the sized-input contract and also bound actual iteration.
+    if not 1 <= len(keys) <= MAX_LOOKUP:
+        raise ValueError('INVALID_LOOKUP_COUNT')
+    rows = tuple(islice(iter(keys), MAX_LOOKUP + 1))
+    if not 1 <= len(rows) <= MAX_LOOKUP or len(rows) != len(keys):
+        raise ValueError('INVALID_LOOKUP_COUNT')
+    for key in rows:
+        _validate_key(key)
+    return [identity[key] for key in rows]
+
+
 def _prefix(addr: tuple) -> tuple[int, int]:
-    return addr[0], address_to_code(addr)
+    code = address_to_code(addr)
+    return addr[0], code
 
 
 class FlatRegistry:
     """Direct hash lookup + strong sorted-prefix-range baseline, plus scan control."""
-    def __init__(self, relations: Sequence[Relation]):
+    def __init__(self, relations: Iterable[Relation]):
         self.relations = _validate_relations(relations)
         self.identity = {r.key: r.relation_id for r in self.relations}
         sorted_pairs = sorted((address_to_code(r.source, DEPTH), r.relation_id)
@@ -107,9 +139,7 @@ class FlatRegistry:
         self.sorted_ids = tuple(i for _, i in sorted_pairs)
 
     def resolve(self, keys: Sequence[tuple]) -> list[int]:
-        if not 1 <= len(keys) <= MAX_LOOKUP:
-            raise ValueError('INVALID_LOOKUP_COUNT')
-        return [self.identity[k] for k in keys]
+        return _resolve_keys(self.identity, keys)
 
     def subtree_sorted(self, addr: tuple) -> list[int]:
         level, p = _prefix(addr)
@@ -129,7 +159,7 @@ class FlatRegistry:
 
 class MicroRegistry:
     """Identical direct keys, additional explicit parent-prefix buckets."""
-    def __init__(self, relations: Sequence[Relation]):
+    def __init__(self, relations: Iterable[Relation]):
         self.relations = _validate_relations(relations)
         self.identity = {r.key: r.relation_id for r in self.relations}
         self.prefix = {}
@@ -141,18 +171,22 @@ class MicroRegistry:
         self.prefix = {k: tuple(v) for k,v in self.prefix.items()}
 
     def resolve(self, keys: Sequence[tuple]) -> list[int]:
-        if not 1 <= len(keys) <= MAX_LOOKUP:
-            raise ValueError('INVALID_LOOKUP_COUNT')
-        return [self.identity[k] for k in keys]
+        return _resolve_keys(self.identity, keys)
 
     def subtree(self, addr: tuple) -> list[int]:
         return list(self.prefix.get(_prefix(addr), ()))
 
     def check_consistency(self) -> None:
         flat = FlatRegistry(self.relations)
-        for key, expected in flat.identity.items():
-            if self.identity.get(key) != expected:
-                raise ValueError('IDENTITY_INDEX_CORRUPTED')
+        try:
+            for key, value in self.identity.items():
+                _validate_key(key)
+                if type(value) is not int:
+                    raise ValueError('INVALID_RELATION_ID')
+        except (ValueError, AttributeError) as exc:
+            raise ValueError('IDENTITY_INDEX_CORRUPTED') from exc
+        if self.identity != flat.identity:
+            raise ValueError('IDENTITY_INDEX_CORRUPTED')
         expected_keys = set()
         for r in self.relations:
             n = address_to_code(r.source, DEPTH)
